@@ -1,0 +1,33 @@
+# Local-only reference material and tests — never publish these
+/_not_codes/
+/tests/
+/audit_report.json
+/reverse/
+/docs/audit_report.json
+/docs/audit_summary.txt
+
+# Python / tool caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# MigotoLab runtime outputs (created next to loaded MOD INIs / exports)
+/.migotolab_cache/
+_migotolab_overrides.ini
+_selftest*/
+/*_restored.blend
+
+# PyInstaller intermediates and outputs (spec files are tracked)
+/build/
+/dist/
+
+# Editors / OS
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini

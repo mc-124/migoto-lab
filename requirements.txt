@@ -1,0 +1,8 @@
+# MigotoLab — system CPython 3.13
+numpy>=2.0
+Pillow>=10
+PySide6>=6.7
+wgpu>=0.33
+glfw>=2.7
+# bpy>=4.2 is intentionally NOT a main dependency. The GPL .blend exporter has
+# its own blend_exporter/requirements.txt and separate executable.

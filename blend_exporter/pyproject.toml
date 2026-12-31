@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "migotolab-blend-exporter"
+version = "0.2.0"
+description = "Standalone GPL .blend exporter for MigotoLab scene exports"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+license = "GPL-3.0-or-later"
+classifiers = [
+  "License :: OSI Approved :: GNU General Public License v3 or later (GPLv3+)",
+  "Operating System :: Microsoft :: Windows",
+  "Programming Language :: Python :: 3.13",
+]
+dependencies = [
+  "numpy>=2.0",
+  "bpy>=4.2",
+]
+
+[project.scripts]
+migotolab-blend = "migotolab_blend.__main__:main"
+
+[tool.setuptools]
+packages = ["migotolab_blend"]
