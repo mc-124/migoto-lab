@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
+import os
 from pathlib import Path
 import re
 from typing import Iterable
@@ -148,15 +150,38 @@ class ResourceDef:
         return not self.is_buffer
 
 
+def default_overrides_directory() -> Path:
+    """Directory for live-variable files, deliberately outside every MOD folder.
+
+    3DMigoto scans a MOD directory for ``*.ini`` files. Keeping our sidecar in
+    the MOD folder makes the game try to load it as another MOD, so overrides
+    live in user data instead. ``MIGOTOLAB_OVERRIDE_DIR`` can relocate them.
+    """
+    override = os.environ.get("MIGOTOLAB_OVERRIDE_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
+    base = os.environ.get("LOCALAPPDATA") or os.environ.get("APPDATA") or str(Path.home())
+    return Path(base) / "MigotoLab" / "overrides"
+
+
+def _overrides_path_for(ini_path: Path) -> Path:
+    canonical = os.path.normcase(str(ini_path.resolve())).encode("utf-8", "replace")
+    digest = hashlib.sha1(canonical).hexdigest()[:16]
+    stem = re.sub(r"[^\w.\-]+", "_", ini_path.stem, flags=re.UNICODE).strip("._") or "mod"
+    return default_overrides_directory() / f"{stem}-{digest}.ini"
+
+
 class IniProject:
     """Parsed MOD INI with lazily-resolved files and companion overrides."""
 
+    # Legacy location used by 0.1/0.2.0; read and migrated, never written again.
     OVERRIDE_FILENAME = "_migotolab_overrides.ini"
 
     def __init__(self, ini_path: str | Path):
         self.ini_path = Path(ini_path).expanduser().resolve()
         self.base_dir = self.ini_path.parent
-        self.overrides_path = self.base_dir / self.OVERRIDE_FILENAME
+        self.legacy_overrides_path = self.base_dir / self.OVERRIDE_FILENAME
+        self.overrides_path = _overrides_path_for(self.ini_path)
         self.sections: list[Section] = []
         self.sections_by_name: dict[str, Section] = {}
         self.resources: dict[str, ResourceDef] = {}
@@ -332,18 +357,13 @@ class IniProject:
                 pass
         return None
 
-    def read_overrides(self) -> dict[str, str]:
-        """Read the optional live-variable sidecar.
-
-        The file is tolerant: variables may be under [Variables] (recommended)
-        or under any section / no section at all, and lines look like
-        ``$swapvar = 1``.
-        """
-        if not self.overrides_path.is_file():
+    @staticmethod
+    def _parse_overrides_file(path: Path) -> dict[str, str]:
+        if not path.is_file():
             return {}
         result: dict[str, str] = {}
         try:
-            text = self.overrides_path.read_text(encoding="utf-8-sig", errors="replace")
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
         except OSError:
             return {}
         for source_line in text.splitlines():
@@ -361,14 +381,46 @@ class IniProject:
                 result[normalize_var(name)] = value.strip()
         return result
 
+    def read_overrides(self) -> dict[str, str]:
+        """Read the optional live-variable file from user data.
+
+        The file is tolerant: variables may be under [Variables] (recommended)
+        or under any section / no section at all, and lines look like
+        ``$swapvar = 1``. A legacy in-MOD sidecar is read only for backward
+        compatibility; the UI/preview migrate and remove it.
+        """
+        if self.overrides_path.is_file():
+            return self._parse_overrides_file(self.overrides_path)
+        return self._parse_overrides_file(self.legacy_overrides_path)
+
+    def migrate_legacy_overrides(self) -> bool:
+        """Move the old in-MOD sidecar into user data and delete it from the MOD.
+
+        Returns True when a legacy file was migrated or removed. The original
+        MOD INI and every other MOD file are never touched.
+        """
+        legacy = self.legacy_overrides_path
+        if not legacy.is_file():
+            return False
+        try:
+            values = self._parse_overrides_file(legacy)
+            if not self.overrides_path.exists():
+                self.write_overrides(values)
+            legacy.unlink()
+        except OSError as error:
+            self.warnings.append(f"无法迁移旧版实时变量文件 {legacy}: {error}")
+            return False
+        return True
+
     def write_overrides(self, values: dict[str, str | int | float]) -> None:
-        """Atomically write the sidecar so an external editor never sees half a file."""
-        import os
+        """Atomically write the sidecar in user data, never inside the MOD."""
         import tempfile
 
         lines = [
             "; MigotoLab live variables.",
             "; Save this file to apply changes to the running preview. The original MOD INI is not modified.",
+            "; This file lives outside the MOD directory so 3DMigoto never loads it.",
+            f"; Source INI: {self.ini_path}",
             "; $names are case-insensitive. Values may be numbers or INI expressions.",
             "[Variables]",
         ]

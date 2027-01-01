@@ -204,6 +204,58 @@ class _GroupDraft:
 
 
 _ROLE_KEYS = ("diffuse", "light", "normal", "emission")
+_TEXTURE_ROLE_SUFFIX = re.compile(
+    r"(?:(?:high)?lightmap|normalmap|diffusemap|diffuse|materialmap|emissionmap|stockingmap|maskmap|ramp(?:map)?|shadowmap)\d*$",
+    re.IGNORECASE,
+)
+
+
+def _texture_family(section_name: str) -> str:
+    """Strip TextureOverride, semantic role and single-letter variant suffixes."""
+    stem = re.sub(r"(?i)^textureoverride", "", section_name).strip()
+    for _ in range(8):
+        updated = re.sub(r"(?i)[-_]low\d*$", "", stem)
+        updated = _TEXTURE_ROLE_SUFFIX.sub("", updated)
+        if updated == stem:
+            break
+        stem = updated
+    variant = re.match(r"^(.+?)([A-Z])$", stem)
+    if variant and len(variant.group(1)) >= 3:
+        stem = variant.group(1)
+    return stem.lower()
+
+
+def _numeric_families_related(first: str, second: str | None) -> bool:
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    if first.startswith(second):
+        remainder = first[len(second):]
+    elif second.startswith(first):
+        remainder = second[len(first):]
+    else:
+        return False
+    # Allow numbered sibling parts (limb -> limb2) but never collapse distinct
+    # semantic families such as body/hair/face that only share a prefix.
+    return bool(re.fullmatch(r"[._-]?\d+", remainder))
+
+
+def _families_related(first: str, second: str | None) -> bool:
+    """Whether a later draw may inherit the previous draw's material set."""
+    if _numeric_families_related(first, second):
+        return True
+    if not first or not second:
+        return False
+    common = 0
+    for char_a, char_b in zip(first, second):
+        if char_a != char_b:
+            break
+        common += 1
+    # Sibling setup sections can use different trailing role words while still
+    # sharing a long logical prefix. Require a substantial shared prefix so
+    # unrelated parts under a common project prefix never inherit wrongly.
+    return common >= 8 and common >= 0.6 * min(len(first), len(second))
 
 
 def classify_texture_role(name: str) -> str | None:
@@ -252,6 +304,7 @@ def _infer_texture_set(
     draw: DrawSnapshot,
     snapshot: FrameSnapshot,
     previous: TextureSet | None,
+    previous_family: str | None = None,
 ) -> TextureSet:
     chosen: dict[str, ResourceDef | None] = {role: None for role in _ROLE_KEYS}
     sources: dict[str, str] = {}
@@ -286,12 +339,13 @@ def _infer_texture_set(
         if role is not None:
             assign(resource, f"direct:{slot}")
 
-    owner = draw.section_name.lower()
-    matches = [
-        item
-        for item in snapshot.hash_textures
-        if item.override_section.lower().startswith(owner) and len(item.override_section) > len(draw.section_name)
-    ]
+    owner_family = _texture_family(draw.section_name)
+    family_pairs = [(item, _texture_family(item.override_section)) for item in snapshot.hash_textures]
+    matches = [item for item, family in family_pairs if family == owner_family]
+    if not matches:
+        # Some character parts reuse the texture set of a numbered sibling
+        # (for example limb and limb2); accept only a purely numeric extension.
+        matches = [item for item, family in family_pairs if _numeric_families_related(family, owner_family)]
     # If the explicit binding names a numbered frame/channel variant, prefer
     # hash overrides carrying the same suffix (Diffuse.1 -> ...Diffuse.1).
     direct_suffixes = {
@@ -334,7 +388,7 @@ def _infer_texture_set(
     # Inherit missing channels from the preceding draw in the same INI. This
     # is how B/C submeshes of one character inherit A's body textures even
     # though they only carry a different IB override.
-    if previous is not None:
+    if previous is not None and _families_related(owner_family, previous_family):
         for role in _ROLE_KEYS:
             if chosen.get(role) is None and previous.get(role) is not None:
                 chosen[role] = previous.get(role)
@@ -400,6 +454,7 @@ def plan_scene(project: IniProject, runtime: Runtime, snapshot: FrameSnapshot) -
     unmatched: list[dict[str, Any]] = []
     preview_groups: list[MeshGroup] = []
     previous_material: TextureSet | None = None
+    previous_family: str | None = None
     seen_draw_keys: set[tuple] = set()
     for draw in snapshot.draws:
         if draw.position is None:
@@ -414,8 +469,9 @@ def plan_scene(project: IniProject, runtime: Runtime, snapshot: FrameSnapshot) -
         if draw_key in seen_draw_keys:
             continue
         seen_draw_keys.add(draw_key)
-        material = _infer_texture_set(draw, snapshot, previous_material)
+        material = _infer_texture_set(draw, snapshot, previous_material, previous_family)
         previous_material = material
+        previous_family = _texture_family(draw.section_name)
         draft = None
         for existing in drafts:
             if (
@@ -499,7 +555,7 @@ def plan_scene(project: IniProject, runtime: Runtime, snapshot: FrameSnapshot) -
 def _candidate_strides(file_size: int, max_index: int, declared_stride: int) -> list[tuple[int, int]]:
     required = max_index + 1
     candidates = []
-    for stride in dict.fromkeys([declared_stride, 32, 36, 40, 28, 24, 16]):
+    for stride in dict.fromkeys([declared_stride, 32, 36, 40, 56, 28, 24, 16]):
         if stride <= 0 or file_size % stride:
             continue
         count = file_size // stride
@@ -516,7 +572,7 @@ def _candidate_strides(file_size: int, max_index: int, declared_stride: int) -> 
         return (
             0 if exact else 1,
             abs(stride - declared_stride) if declared_stride else 99,
-            0 if stride == 36 else (1 if stride == 32 else (2 if stride == 40 else 3)),
+            0 if stride == 36 else (1 if stride == 32 else (2 if stride == 40 else (3 if stride == 56 else 4))),
             slack,
             -stride,
         )
@@ -595,16 +651,22 @@ def _decode_split_vertices(
     blend: ResourceDef | None,
     indices: np.ndarray,
     count: int,
+    position_stride: int = 40,
 ) -> tuple[np.ndarray, str, int]:
+    if position_stride not in (40, 56):
+        raise ValueError(f"不支持的拆分位置缓冲 stride={position_stride}")
+    # Split streams put position, normal and tangent at the same offsets.
+    # Newer 56-byte streams append a full float4 bitangent at offset +40; the
+    # unified vertex record does not need it (the tangent w sign is retained).
     pos_dtype = np.dtype(
         {
             "names": ["position", "normal", "tangent"],
             "formats": [("<f4", (3,)), ("<f4", (3,)), ("<f4", (4,))],
             "offsets": [0, 12, 24],
-            "itemsize": 40,
+            "itemsize": position_stride,
         }
     )
-    records = np.frombuffer(position_data[: count * 40], dtype=pos_dtype, count=count)
+    records = np.frombuffer(position_data[: count * position_stride], dtype=pos_dtype, count=count)
     selected = records[indices]
     vertices = np.zeros(indices.size, dtype=VERTEX_DTYPE)
     vertices["position"] = selected["position"].astype(np.float32)
@@ -617,17 +679,17 @@ def _decode_split_vertices(
     vertices["bones"] = 0
 
     texcoord_stride = texcoord.stride if texcoord is not None else 0
-    layout = "split-position40"
+    layout = f"split-position{position_stride}"
     if texcoord is not None:
         raw = runtime.read_buffer(texcoord)
         stride = texcoord_stride
         if stride <= 0 or len(raw) % stride or len(raw) // stride < count:
-            for candidate in (20, 8, 4, 16, 12):
+            for candidate in (28, 20, 8, 4, 16, 12):
                 if len(raw) % candidate == 0 and len(raw) // candidate >= count:
                     stride = candidate
                     break
         texcoord_stride = stride
-        if stride in (20, 8, 4, 16, 12):
+        if stride in (28, 20, 8, 4, 16, 12):
             names = ["uv0", "uv1", "uv2", "uv3", "color"]
             formats: list[Any] = []
             offsets: list[int] = []
@@ -638,14 +700,42 @@ def _decode_split_vertices(
                 names = ["color", "uv0", "uv1"]
                 formats = [("u1", (4,)), ("<f4", (2,)), ("<f4", (2,))]
                 offsets = [0, 4, 12]
+            elif stride == 28:
+                # Packed RGBA colour, then three fp32 UV pairs.  The first
+                # two pairs are UV0/UV1; a third auxiliary pair follows at
+                # +20 and is not part of the unified two-UV record.
+                names = ["color", "uv0", "uv1"]
+                formats = [("u1", (4,)), ("<f4", (2,)), ("<f4", (2,))]
+                offsets = [0, 4, 12]
             elif stride == 16:
                 formats = [("<f2", (2,)), ("<f2", (2,)), ("<f2", (2,)), ("<f2", (2,))]
                 offsets = [0, 4, 8, 12]  # color is absent; not selected
                 names = ["uv0", "uv1", "uv2", "uv3"]
             elif stride == 12:
-                names = ["uv0", "uv1", "color"]
-                formats = [("<f2", (2,)), ("<f2", (2,)), ("u1", (4,))]
-                offsets = [0, 4, 8]
+                # Two encodings are handled:
+                #   A: half2 UV0 + half2 UV1 + packed RGBA colour
+                #   B: packed RGBA colour + half2 UV0 + half2 UV1
+                # Pick the layout whose half-float fields look like real UVs
+                # across a sample instead of assuming one fixed ordering.
+                sample_records = min(len(raw) // 12, 4096)
+                sample = np.frombuffer(raw[: sample_records * 12], dtype=np.uint8).reshape(-1, 12)
+                half_values = np.frombuffer(np.ascontiguousarray(sample), dtype="<f2").reshape(-1, 6)
+                finite = np.isfinite(half_values)
+                in_range = finite & (np.abs(half_values) < 4.0)
+                if sample_records:
+                    # A uses half indices 0..3; B uses indices 2..5.
+                    score_a = float(in_range[:, :4].mean())
+                    score_b = float(in_range[:, 2:6].mean())
+                else:
+                    score_a, score_b = 0.0, 0.0
+                if score_b > score_a:
+                    names = ["color", "uv0", "uv1"]
+                    formats = [("u1", (4,)), ("<f2", (2,)), ("<f2", (2,))]
+                    offsets = [0, 4, 8]
+                else:
+                    names = ["uv0", "uv1", "color"]
+                    formats = [("<f2", (2,)), ("<f2", (2,)), ("u1", (4,))]
+                    offsets = [0, 4, 8]
             elif stride == 8:
                 # Two encodings occur in the test corpus:
                 #   (a) half2 UV0 + half2 UV1 (object dumps, blue-ish unused UV1)
@@ -763,7 +853,10 @@ def _fix_attributes(vertices: np.ndarray, triangles: np.ndarray, warnings: list[
 
     # Tangents are optional for the HSR textured look, but exporters and
     # Blender benefit from a valid orthonormal frame.
-    tangents = vertices["tangent"].astype(np.float64)
+    with np.errstate(invalid="ignore", over="ignore"):
+        tangents = vertices["tangent"].astype(np.float64)
+    tangents = np.nan_to_num(tangents, nan=0.0, posinf=0.0, neginf=0.0, copy=False)
+    tangents[np.abs(tangents) > 1e4] = 0.0
     tangent_xyz = tangents[:, :3]
     n = normals
     dot_nt = np.einsum("ij,ij->i", tangent_xyz, n)
@@ -821,9 +914,9 @@ def decode_mesh_group(project: IniProject, runtime: Runtime, draft: _GroupDraft)
         if actual_stride != declared:
             warnings.append(f"INI stride={declared} 与数据不一致，按 {actual_stride} 解析（{position.filename}）")
         from_merged = actual_stride in (32, 36)
-    elif declared == 40:
-        actual_stride = 40
-        position_count = len(position_data) // 40
+    elif declared in (40, 56):
+        actual_stride = declared
+        position_count = len(position_data) // declared
     elif declared in (0, 12, 20, 24, 28, 48):
         candidates = _candidate_strides(len(position_data), max_index, declared)
         if not candidates:
@@ -870,7 +963,14 @@ def decode_mesh_group(project: IniProject, runtime: Runtime, draft: _GroupDraft)
         texcoord_stride = 0
     else:
         vertices, layout, texcoord_stride = _decode_split_vertices(
-            runtime, position, position_data, draft.texcoord, draft.blend, unique_indices, position_count
+            runtime,
+            position,
+            position_data,
+            draft.texcoord,
+            draft.blend,
+            unique_indices,
+            position_count,
+            position_stride=actual_stride,
         )
     if not from_merged and draft.texcoord is None:
         warnings.append("MOD 没有提供 Texcoord 顶点流；预览只能把纹理采样在 UV=(0,0)，无法还原原贴图映射。")

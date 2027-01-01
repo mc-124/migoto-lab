@@ -71,7 +71,8 @@ class PreviewSession:
         self.visible_ids: set[str] | None = None
         self.settings = RenderSettings()
         self.camera = CameraState()
-        self.animation_playing = True
+        # Default to paused so frame-driven MODs do not run away when opened.
+        self.animation_playing = False
         self.animation_time = 0.0
         self.animation_step_seconds = 1.0 / 60.0
         self._last_animation_wall_time = time.perf_counter()
@@ -106,6 +107,7 @@ class PreviewSession:
             _log(reason)
         self.project = IniProject.load(self.ini_path)
         self.runtime = Runtime(self.project)
+        migrated = self.project.migrate_legacy_overrides()
         self.last_overrides = self.project.read_overrides()
         applied = self.runtime.apply_overrides(self.last_overrides)
         self.animation_time = 0.0
@@ -127,6 +129,8 @@ class PreviewSession:
             f"已加载 {self.ini_path.name}: {len(self.project.constants)} 个常量, "
             f"DRAW_TYPE={self.runtime.draw_type}" + (f", 已应用 {len(applied)} 个侧车变量" if applied else "")
         )
+        if migrated:
+            _log("已把旧版实时变量文件移出 MOD 目录到用户数据目录。")
         self.rebuild_now("initial")
 
     def apply_snapshot(self, snapshot: FrameSnapshot, *, reason: str = "") -> None:

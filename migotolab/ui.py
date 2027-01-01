@@ -264,7 +264,7 @@ class MainWindow(QMainWindow):
         self._last_groups_fingerprint: tuple | None = None
         self._last_diagnostics_update = 0.0
         self._animation_ui_syncing = False
-        self._desired_animation_playing = True
+        self._desired_animation_playing = False
         self._renderer_ready = False
 
         self.render_process = RenderProcess(self)
@@ -339,8 +339,8 @@ class MainWindow(QMainWindow):
         sidecar_row.addWidget(self.clear_overrides_button)
         variables_layout.addLayout(sidecar_row)
         self.overrides_info_label = QLabel(
-            "在这里修改 $" + "变量后回车即可实时生效；也可以用外部编辑器修改旁边的 _migotolab_overrides.ini 并保存。\n"
-            "原始 MOD INI 也会被监视：直接改其 [Constants] 数值并保存，预览会重新加载。"
+            "在这里修改 $变量后回车即可实时生效；也可以用外部编辑器修改独立目录中的实时变量文件并保存。\n"
+            "变量文件不会写入 MOD 目录。原始 MOD INI 也会被监视：直接改其 [Constants] 数值并保存，预览会重新加载。"
         )
         self.overrides_info_label.setWordWrap(True)
         self.overrides_info_label.setStyleSheet("color: #555; padding: 2px;")
@@ -475,7 +475,7 @@ class MainWindow(QMainWindow):
         animation_box = QGroupBox("动画调试")
         animation_layout = QVBoxLayout(animation_box)
         self.animation_play_check = QCheckBox("自动播放动画（[Present] / 时间变量每帧自动执行）")
-        self.animation_play_check.setChecked(True)
+        self.animation_play_check.setChecked(False)
         self.animation_play_check.toggled.connect(self._animation_toggle_changed)
         animation_layout.addWidget(self.animation_play_check)
         animation_row = QHBoxLayout()
@@ -485,7 +485,7 @@ class MainWindow(QMainWindow):
         animation_row.addWidget(self.animation_step_button)
         animation_row.addStretch(1)
         animation_layout.addLayout(animation_row)
-        self.animation_state_label = QLabel("自动播放：开 · 模拟时间 0.000 s · 步长 1/60 s")
+        self.animation_state_label = QLabel("自动播放：已暂停 · 模拟时间 0.000 s · 步长 1/60 s")
         self.animation_state_label.setStyleSheet("color: #555;")
         animation_layout.addWidget(self.animation_state_label)
         animation_note = QLabel("暂停后不再自动执行 [Present]/时间表达式，渲染窗仍可鼠标操作；单步每次恰好推进一个 1/60 秒逻辑帧。")
@@ -638,6 +638,7 @@ class MainWindow(QMainWindow):
                 f"在下方修改 $变量后回车/失焦即生效；也可用外部编辑器修改并保存：\n{project.overrides_path}\n"
                 "原始 MOD INI 也会被监视：直接改其 [Constants] 数值并保存，预览会重新加载。"
             )
+            migrated_legacy = project.migrate_legacy_overrides()
             self.sidecar_overrides = project.read_overrides()
             project.ensure_overrides_file()
             self.variable_rows.clear()
@@ -653,6 +654,8 @@ class MainWindow(QMainWindow):
                 f"打开 {project.ini_path}：{len(project.constants)} 个常量, {len(project.resource_list)} 个资源, "
                 f"DRAW_TYPE={runtime.draw_type}",
             )
+            if migrated_legacy:
+                self._append_log("已把旧版 _migotolab_overrides.ini 移出 MOD 目录，保存到用户数据目录并删除旧文件。", "warning")
             self._build_variable_rows(project, runtime.variables)
             self._last_groups_fingerprint = None
             self._set_group_tree([])

@@ -152,6 +152,17 @@ class _ExecStats:
     draw_command_seen: bool = False
     ib_written: bool = False
     this_written: bool = False
+    vertex_written: set[str] = field(default_factory=set)
+
+
+@dataclass
+class _VertexProfile:
+    """Vertex-stream bindings collected from setup overrides of one logical part."""
+
+    stem: str
+    source_section: str
+    bindings: dict[str, Any] = field(default_factory=dict)
+    mode: str | None = None
 
 
 @dataclass
@@ -183,6 +194,7 @@ class Runtime:
         self._stats = _ExecStats()
         self._draws: list[DrawSnapshot] = []
         self._current_override: Section | None = None
+        self._vertex_profiles: dict[str, _VertexProfile] = {}
         self.reset()
 
     def _looks_modern(self) -> bool:
@@ -348,11 +360,97 @@ class Runtime:
         except Exception:
             return 0
 
-    def evaluate(self, text: str, builtins: dict[str, float | int] | None = None) -> bool:
+    def evaluate(
+        self,
+        text: str,
+        builtins: dict[str, float | int] | None = None,
+        state: dict[str, Any] | None = None,
+    ) -> bool:
+        """Evaluate a condition, including simple 3DMigoto property reads.
+
+        Some templates gate callbacks with ``if vb0->Stride == 40``.  Property
+        reads are rewritten to internal builtin names before parsing, and the
+        current virtual state supplies the stride.  When the original game VB
+        is not present in an offline MOD, the normal HSR 40-byte stream is
+        assumed so that generic callbacks remain discoverable.
+        """
+        scope_builtins = dict(builtins or self._base_builtins())
+        if state is not None:
+            for index in range(0, 8):
+                resource = state.get(f"vb{index}")
+                if isinstance(resource, ResourceDef):
+                    scope_builtins[f"prop_vb{index}__stride"] = float(resource.stride)
+        scope_builtins.setdefault("prop_vb0__stride", 40.0)
+        normalized = re.sub(
+            r"\b([A-Za-z_][A-Za-z0-9_]*)\s*->\s*([A-Za-z_][A-Za-z0-9_]*)",
+            lambda match: f"prop_{match.group(1).lower()}__{match.group(2).lower()}",
+            text,
+        )
         try:
-            return evaluate_condition(text, self.variables, builtins or self._base_builtins())
+            return evaluate_condition(normalized, self.variables, scope_builtins)
         except Exception:
             return False
+
+    @staticmethod
+    def _profile_stem(section_name: str) -> str:
+        stem = re.sub(r"(?i)^textureoverride", "", section_name)
+        role_suffix = re.compile(
+            r"(?:vertexlimit(?:raise|draw)?|positions?|texcoords?|blend|draw|ib)$",
+            re.IGNORECASE,
+        )
+        while True:
+            updated = role_suffix.sub("", stem)
+            if updated == stem:
+                break
+            stem = updated
+        return (stem or section_name).lower()
+
+    @staticmethod
+    def _profile_owner_remainder(section_name: str) -> str:
+        return re.sub(r"(?i)^textureoverride", "", section_name).strip().lower()
+
+    @staticmethod
+    def _is_vertex_binding_key(key: str) -> bool:
+        key = key.lower()
+        return key in (_SRMI_POS, _SRMI_BLEND) or bool(re.match(r"^vb\d+$", key))
+
+    def _match_vertex_profile(self, section_name: str) -> _VertexProfile | None:
+        owner = self._profile_owner_remainder(section_name)
+        best: _VertexProfile | None = None
+        for stem, profile in self._vertex_profiles.items():
+            if stem and owner.startswith(stem) and (best is None or len(stem) > len(best.stem)):
+                best = profile
+        return best
+
+    def _apply_vertex_profile(self, state: dict[str, Any], profile: _VertexProfile | None) -> None:
+        if profile is None:
+            return
+        # A profile describes the complete vertex-stream set of one logical
+        # part.  Clear managed slots that this profile does not define so a
+        # previous part's texcoord/blend buffer cannot leak into it (for
+        # example a crown with no texcoord stream must not inherit hair UVs).
+        managed = set(profile.bindings)
+        managed.update(key for key in state if self._is_vertex_binding_key(key))
+        for key in managed:
+            if key not in profile.bindings:
+                state[key] = None
+        for key, value in profile.bindings.items():
+            state[key] = value
+        if profile.mode in ("srmi", "vb0"):
+            state["__position_mode__"] = profile.mode
+
+    def _record_vertex_profile(self, override: Section, state: dict[str, Any], stats: _ExecStats) -> None:
+        if not stats.vertex_written:
+            return
+        stem = self._profile_stem(override.name)
+        profile = self._vertex_profiles.get(stem)
+        if profile is None:
+            profile = _VertexProfile(stem=stem, source_section=override.name)
+            self._vertex_profiles[stem] = profile
+        for key in stats.vertex_written:
+            profile.bindings[key] = state.get(key)
+        profile.mode = state.get("__position_mode__", profile.mode)
+        profile.source_section = override.name
 
     # -------------------------------------------------------------- execution
     def step(self, time_seconds: float) -> FrameSnapshot:
@@ -364,6 +462,7 @@ class Runtime:
         self._hash_textures = []
         self._draws = []
         self._state = {}
+        self._vertex_profiles = {}
 
         present = self.project.section("Present")
         if present is not None:
@@ -397,6 +496,12 @@ class Runtime:
             match_first = self._parse_int(override.get("match_first_index")) or 0
             vertex_count = self._parse_int(override.get("override_vertex_count")) or 0
             builtins = self._base_builtins(first_index=match_first, index_count=0, vertex_count=vertex_count)
+            # Setup callbacks (…Blend / …Texcoord / …Position) and draw
+            # callbacks are often not adjacent in complex MODs.  Re-apply the
+            # vertex profile belonging to this logical part so an earlier draw
+            # or a later setup section cannot contaminate its SRMI/vb0/vb1/vb2
+            # bindings.
+            self._apply_vertex_profile(self._state, self._match_vertex_profile(override.name))
             self._execute_lines(
                 override.lines,
                 section=override.name,
@@ -406,6 +511,7 @@ class Runtime:
                 emit_draws=True,
                 recursion=set(),
             )
+            self._record_vertex_profile(override, self._state, self._stats)
             if self._stats.this_written:
                 resource = self._state.get("this")
                 if isinstance(resource, ResourceDef) and resource.is_texture and resource.filename:
@@ -498,6 +604,8 @@ class Runtime:
 
     def _bind(self, key: str, raw_value: str, state: dict[str, Any], *, stats: _ExecStats) -> None:
         key_lower = key.lower()
+        if self._is_vertex_binding_key(key_lower):
+            stats.vertex_written.add(key_lower)
         if re.match(r"(?i)^(?:null|none)$", raw_value.strip()):
             state[key_lower] = None
             if key_lower == "this":
@@ -522,6 +630,7 @@ class Runtime:
                 # Old HSR/GIMI object MODs bind a merged vertex buffer through
                 # `this = ResourceX` instead of `vb0 = ...`.
                 state["vb0"] = resource
+                stats.vertex_written.add("vb0")
                 state["__position_mode__"] = "vb0"
 
     @staticmethod
@@ -555,7 +664,7 @@ class Runtime:
             lower = text.lower()
             if lower.startswith("if "):
                 parent = is_active()
-                matched = parent and self.evaluate(text[3:].strip(), builtins)
+                matched = parent and self.evaluate(text[3:].strip(), builtins, state)
                 frames.append(_IfFrame(parent, bool(matched), bool(matched)))
                 continue
             if lower.startswith("elif ") or lower.startswith("else if "):
@@ -564,7 +673,7 @@ class Runtime:
                     continue
                 expression = text[5:].strip() if lower.startswith("elif ") else text[8:].strip()
                 frame = frames[-1]
-                matched = frame.parent_active and not frame.matched and self.evaluate(expression, builtins)
+                matched = frame.parent_active and not frame.matched and self.evaluate(expression, builtins, state)
                 frame.active = bool(matched)
                 frame.matched = frame.matched or bool(matched)
                 continue
